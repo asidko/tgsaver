@@ -1,0 +1,11 @@
+# Signing key: never commit
+*.jks
+*.keystore
+.ks-pass
+
+/build/
+/dl/
+/test/
+*.apk
+*.idsig
+SHA256SUMS
