@@ -18,16 +18,17 @@ A small Android app with one job: put things into your Telegram Saved Messages.
 Share a file, a photo, a link or some text, pick **Saved Messages**, and it uploads in
 the background. No chat to choose, no send button.
 
-<p align="center">
-  <img src="docs/screenshots/home.png" alt="Home screen: Browse files and send, quick-send cards for clipboard, last download and last screenshot, and recent Saved Messages" width="480">
-  <br><em>Home screen, shown with sample data.</em>
-</p>
-
 ## What's new in v1.1.0
 
 - **Quick send** — one tap sends the clipboard, your last download or your last screenshot.
 - **Recent list** — the last 5 Saved Messages, updated live.
 - **Light and dark** — the app follows the system theme.
+
+## Why
+
+Saved Messages is a handy place to keep things and move them between devices. Getting
+something there usually means share, find the chat, confirm. TG Saver cuts that to
+picking one entry in the share menu.
 
 ## Install
 
@@ -35,12 +36,6 @@ You need Android 7.0 or newer on an **arm64** device.
 
 1. Download `TGSaver.apk` from the [latest release](https://github.com/asidko/tgsaver/releases/latest).
 2. Open it, and allow your browser or file manager to install unknown apps if Android asks.
-
-To check the download, put `SHA256SUMS` from the same release next to the APK and run:
-
-```sh
-sha256sum -c SHA256SUMS
-```
 
 ## First run
 
@@ -58,12 +53,6 @@ TG Saver signs in as you, with your own Telegram API keys. You do this once.
 - **Log out** — in the ⋮ menu.
 
 Files, including photos and videos, are sent as documents, so Telegram doesn't recompress them.
-
-## Why
-
-Saved Messages is a handy place to keep things and move them between devices. Getting
-something there usually means share, find the chat, confirm. TG Saver cuts that to
-picking one entry in the share menu.
 
 ## How it compares
 
@@ -98,24 +87,11 @@ You need Termux or Linux with JDK 17+ and the Android build-tools (`aapt2`, `d8`
 Without the release key, the APK is signed with a throwaway key. Android won't install it
 over a release copy, so uninstall that one first.
 
-### Architecture
-
-Four classes of plain Java, in `app/src/com/tgsaver/`:
-
-- `Td` — the one shared TDLib client: login state and the Saved Messages chat.
-- `ShareActivity` — invisible; takes the share, hands it to the service and closes.
-- `UploadService` — foreground service that sends the files and reports progress.
-- `MainActivity` — login and home screen, built in code.
-
 ## About the code
 
-TG Saver is AI-assisted: the code was written with Claude Code. The author decided what
-the app does and how it looks, and asked for changes after using it. It was
-tested by hand on one Android 13 arm64 tablet, including real text and file shares.
-
-CI builds the APK. There are no automated tests yet, and other devices and Android
-versions are untested. If something in the code looks wrong, please report it like any
-other bug.
+TG Saver is built with plain Java and Android's own tools, with no heavy
+frameworks on top. The only extra inside is Telegram's official library,
+which does the sending.
 
 ## Contributing
 
