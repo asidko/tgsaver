@@ -22,10 +22,13 @@ import org.drinkless.tdlib.TdApi;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -33,6 +36,7 @@ import java.util.concurrent.Executors;
 /** Copies shared content to local files and sends it to Saved Messages via TDLib. */
 public class UploadService extends Service implements Td.Listener {
     private static final String CH = "upload";
+    static final String EXTRA_ALBUM = "album";
     private static final int NOTIF_PROGRESS = 1, NOTIF_DONE = 2;
 
     public static void start(Context c, Intent i) {
@@ -42,8 +46,9 @@ public class UploadService extends Service implements Td.Listener {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Object lock = new Object();
     // Everything not yet finished: shares being copied + messages being sent. Service stops at 0.
-    private int inFlight, savedCount, failedCount;
-    private final HashSet<Long> pending = new HashSet<>();            // temp message ids awaiting upload
+    private int inFlight, savedCount, failedCount, skippedCount;
+    private final HashMap<Long, String> pending = new HashMap<>();    // temp message ids awaiting upload
+    private final HashSet<String> sending = new HashSet<>();
     private final HashMap<Integer, long[]> progress = new HashMap<>(); // file id -> {uploaded, total}
     private String lastFailure;
     private int lastStartId;
@@ -88,12 +93,12 @@ public class UploadService extends Service implements Td.Listener {
         worker.execute(() -> {
             try { process(intent); }
             catch (Throwable t) { fail(t.toString()); }
-            finally { finish(); }
+            finally { finish(1); }
         });
         return START_NOT_STICKY;
     }
 
-    private void process(Intent in) {
+    private void process(Intent in) throws IOException {
         String text = in.getStringExtra("text");
         String subject = in.getStringExtra("subject");
         ClipData clip = in.getClipData();
@@ -106,54 +111,107 @@ public class UploadService extends Service implements Td.Listener {
 
         int n = clip == null ? 0 : clip.getItemCount();
         if (n == 0) {
-            if (caption != null) send(chatId, new TdApi.InputMessageText(formatted(caption), null, false));
+            if (caption == null) return;
+            String key = Sent.key(caption);
+            if (claim(key)) send(chatId, new Item(key, new TdApi.InputMessageText(formatted(caption), null, false)));
             return;
         }
+        boolean album = in.getBooleanExtra(EXTRA_ALBUM, false);
+        List<Item> group = new ArrayList<>();
         for (int i = 0; i < n; i++) {
             Uri u = clip.getItemAt(i).getUri();
             if (u == null) continue;
             updateNotif("Copying " + (i + 1) + "/" + n + "…", 0, 0);
             File f;
-            try { f = "file".equals(u.getScheme()) ? new File(u.getPath()) : copyToCache(u, n == 1 ? in.getStringExtra("mime") : null); }
-            catch (Exception e) { fail("Can't read " + u.getLastPathSegment() + ": " + e.getMessage()); continue; }
-            String cap = (i == 0 && caption != null && !caption.equals(f.getName())) ? caption : "";
+            String cap, key;
+            try {
+                f = "file".equals(u.getScheme()) ? new File(u.getPath()) : copyToCache(u, n == 1 ? in.getStringExtra("mime") : null);
+                cap = (i == 0 && caption != null && !caption.equals(f.getName())) ? caption : "";
+                key = Sent.key(f, cap);
+            } catch (Exception e) { fail("Can't read " + u.getLastPathSegment() + ": " + e.getMessage()); continue; }
+            if (!claim(key)) continue;
             TdApi.InputDocument doc = new TdApi.InputDocument(new TdApi.InputFileLocal(f.getAbsolutePath()), null, true);
-            send(chatId, new TdApi.InputMessageDocument(doc, formatted(cap)));
+            Item item = new Item(key, new TdApi.InputMessageDocument(doc, formatted(cap)));
+            if (album) group.add(item); else send(chatId, item);
+        }
+        if (!group.isEmpty()) send(chatId, group.toArray(new Item[0]));
+    }
+
+    private static final class Item {
+        final String key;
+        final TdApi.InputMessageContent content;
+
+        Item(String key, TdApi.InputMessageContent content) { this.key = key; this.content = content; }
+    }
+
+    private boolean claim(String key) {
+        synchronized (lock) {
+            if (!td.sent.containsKey(key) && sending.add(key)) return true;
+            skippedCount++;
+            return false;
         }
     }
 
     private static TdApi.FormattedText formatted(String s) { return new TdApi.FormattedText(s, new TdApi.TextEntity[0]); }
 
     /** Non-blocking: TDLib returns the temp message first, then UpdateMessageSend{Succeeded,Failed} on the same thread. */
-    private void send(long chatId, TdApi.InputMessageContent content) {
-        synchronized (lock) { inFlight++; }
-        td.send(new TdApi.SendMessage(chatId, null, null, null, null, content), r -> {
+    private void send(long chatId, Item... items) {
+        synchronized (lock) { inFlight += items.length; }
+        td.send(request(chatId, items), r -> {
             if (r instanceof TdApi.Message) {
-                TdApi.Message m = (TdApi.Message) r;
-                synchronized (lock) {
-                    pending.add(m.id);
-                    if (m.content instanceof TdApi.MessageDocument) trackProgress(((TdApi.MessageDocument) m.content).document.document);
-                }
+                track((TdApi.Message) r, items[0]);
+            } else if (r instanceof TdApi.Messages) {
+                TdApi.Message[] messages = ((TdApi.Messages) r).messages;
+                for (int i = 0; i < items.length; i++) track(messages[i], items[i]);
+            } else if (items.length > 1) {
+                for (Item item : items) send(chatId, item);
+                finish(items.length);
             } else {
-                fail(r instanceof TdApi.Error ? ((TdApi.Error) r).message : r.toString());
-                finish();
+                failItem(items[0].key, r instanceof TdApi.Error ? ((TdApi.Error) r).message : r.toString());
             }
         });
+    }
+
+    private static TdApi.Function<?> request(long chatId, Item[] items) {
+        if (items.length == 1) return new TdApi.SendMessage(chatId, null, null, null, null, items[0].content);
+        TdApi.InputMessageContent[] contents = new TdApi.InputMessageContent[items.length];
+        for (int i = 0; i < items.length; i++) contents[i] = items[i].content;
+        return new TdApi.SendMessageAlbum(chatId, null, null, null, contents);
+    }
+
+    private void track(TdApi.Message m, Item item) {
+        synchronized (lock) {
+            pending.put(m.id, item.key);
+            if (m.content instanceof TdApi.MessageDocument) trackProgress(((TdApi.MessageDocument) m.content).document.document);
+        }
+    }
+
+    private String takePending(long messageId) {
+        synchronized (lock) { return pending.remove(messageId); }
     }
 
     @Override
     public void onUpdate(TdApi.Object o) {
         if (o instanceof TdApi.UpdateMessageSendSucceeded) {
+            String key = takePending(((TdApi.UpdateMessageSendSucceeded) o).oldMessageId);
+            if (key == null) return;
             synchronized (lock) {
-                if (!pending.remove(((TdApi.UpdateMessageSendSucceeded) o).oldMessageId)) return;
+                td.sent.add(key);
+                sending.remove(key);
                 savedCount++;
             }
-            finish();
+            finish(1);
         } else if (o instanceof TdApi.UpdateMessageSendFailed) {
             TdApi.UpdateMessageSendFailed u = (TdApi.UpdateMessageSendFailed) o;
-            synchronized (lock) { if (!pending.remove(u.oldMessageId)) return; }
-            fail(u.error.message);
-            finish();
+            String key = takePending(u.oldMessageId);
+            if (key != null) failItem(key, u.error.message);
+        } else if (o instanceof TdApi.UpdateDeleteMessages) {
+            TdApi.UpdateDeleteMessages u = (TdApi.UpdateDeleteMessages) o;
+            if (u.fromCache || u.chatId != td.savedChatIdNow()) return;
+            for (long id : u.messageIds) {
+                String key = takePending(id);
+                if (key != null) failItem(key, "Cancelled");
+            }
         } else if (o instanceof TdApi.UpdateFile) {
             TdApi.File f = ((TdApi.UpdateFile) o).file;
             long up = 0, total = 0;
@@ -181,8 +239,14 @@ public class UploadService extends Service implements Td.Listener {
         synchronized (lock) { failedCount++; lastFailure = msg; }
     }
 
-    private void finish() {
-        synchronized (lock) { inFlight--; }
+    private void failItem(String key, String msg) {
+        synchronized (lock) { sending.remove(key); }
+        fail(msg);
+        finish(1);
+    }
+
+    private void finish(int n) {
+        synchronized (lock) { inFlight -= n; }
         maybeStop();
     }
 
@@ -190,18 +254,20 @@ public class UploadService extends Service implements Td.Listener {
     private void maybeStop() { td.runOnMain(this::checkStop); }
 
     private void checkStop() {
-        int saved, failed;
+        int saved, failed, skipped;
         String why;
         synchronized (lock) {
             if (inFlight > 0) return;
-            saved = savedCount; failed = failedCount; why = lastFailure;
-            savedCount = 0; failedCount = 0; lastFailure = null;
+            saved = savedCount; failed = failedCount; skipped = skippedCount; why = lastFailure;
+            savedCount = 0; failedCount = 0; skippedCount = 0; lastFailure = null;
             progress.clear();
+            sending.clear();
         }
         deleteTree(new File(getCacheDir(), "share"));
-        if (saved + failed > 0) {
-            String title = failed == 0 ? "Saved to Saved Messages" : "Some items failed";
-            String body = saved + " saved" + (failed > 0 ? ", " + failed + " failed: " + why : "");
+        if (saved + failed + skipped > 0) {
+            String title = failed > 0 ? "Some items failed" : saved > 0 ? "Saved to Saved Messages" : "Already sent";
+            String body = saved + " saved" + (skipped > 0 ? ", " + skipped + " duplicate" + (skipped > 1 ? "s" : "") + " skipped" : "")
+                    + (failed > 0 ? ", " + failed + " failed: " + why : "");
             nm.notify(NOTIF_DONE, builder().setContentTitle(title).setContentText(body)
                     .setSmallIcon(android.R.drawable.stat_sys_upload_done).setAutoCancel(true).build());
         }

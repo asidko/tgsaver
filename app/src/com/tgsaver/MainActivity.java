@@ -34,16 +34,36 @@ import android.widget.Toast;
 import org.drinkless.tdlib.TdApi;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.IntConsumer;
 
 /** Login flow + quick-send home screen. Colors come from the system light/dark theme. */
 public class MainActivity extends Activity implements Td.Listener {
     private static final int PICK = 7;
+    private static final int MAX_ALBUM = 10;
+    private static final ExecutorService background = Executors.newSingleThreadExecutor();
 
     private Td td;
     private LinearLayout root;
     private int ink, paper, grey, line; // from theme
-    private LinearLayout recentBox;
-    private final Runnable reloadRecent = this::loadRecent;
+    private LinearLayout quickBox, recentBox;
+    private CharSequence clipText;
+    private List<File> downloads = new ArrayList<>(), shots = new ArrayList<>();
+    private Bitmap shotThumb;
+    private int downloadCount = 1, shotCount = 1;
+    private Set<File> sentFiles = new HashSet<>();
+    private String sentText;
+    private final Runnable reloadSaved = () -> { loadRecent(); loadSent(); };
 
     @Override
     protected void onCreate(Bundle b) {
@@ -70,6 +90,7 @@ public class MainActivity extends Activity implements Td.Listener {
 
     @Override protected void onResume() { super.onResume(); td.addListener(this); render(); }
     @Override protected void onPause() { td.removeListener(this); super.onPause(); }
+    @Override protected void onStop() { downloadCount = shotCount = 1; super.onStop(); }
 
     @Override
     public void onWindowFocusChanged(boolean focus) {
@@ -81,8 +102,8 @@ public class MainActivity extends Activity implements Td.Listener {
     public void onUpdate(TdApi.Object o) {
         if (o instanceof TdApi.UpdateAuthorizationState || o instanceof TdApi.Chat) runOnUiThread(this::render);
         else if (touchesSaved(o)) runOnUiThread(() -> { // debounce bursts of updates
-            root.removeCallbacks(reloadRecent);
-            root.postDelayed(reloadRecent, 400);
+            root.removeCallbacks(reloadSaved);
+            root.postDelayed(reloadSaved, 400);
         });
         else if (o instanceof TdApi.Error) runOnUiThread(() -> toast(((TdApi.Error) o).message));
     }
@@ -91,7 +112,7 @@ public class MainActivity extends Activity implements Td.Listener {
 
     private void render() {
         root.removeAllViews();
-        recentBox = null;
+        quickBox = recentBox = null;
         TdApi.AuthorizationState s = td.authState;
 
         if (!td.hasApiKeys()) {
@@ -147,19 +168,9 @@ public class MainActivity extends Activity implements Td.Listener {
                 .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), PICK));
 
         section("Quick send");
-        CharSequence clip = clipboardPreview();
-        card("Clipboard", clip == null ? "Empty" : clip, null, clip == null ? null : v -> sendClipboard());
-
-        if (!hasFilesAccess()) {
-            card("Last download & screenshot", "Tap to allow file access (one time)", null, v -> startActivity(
-                    new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + getPackageName()))));
-        } else {
-            File dl = newest(publicDir(Environment.DIRECTORY_DOWNLOADS));
-            File shot = newest(new File(publicDir(Environment.DIRECTORY_PICTURES), "Screenshots"),
-                    new File(publicDir(Environment.DIRECTORY_DCIM), "Screenshots"));
-            card("Last download", describe(dl), null, dl == null ? null : v -> sendFiles(Uri.fromFile(dl)));
-            card("Last screenshot", describe(shot), thumb(shot), shot == null ? null : v -> sendFiles(Uri.fromFile(shot)));
-        }
+        quickBox = vertical();
+        root.addView(quickBox);
+        loadQuick();
 
         LinearLayout head = new LinearLayout(this);
         head.setGravity(Gravity.CENTER_VERTICAL);
@@ -173,12 +184,56 @@ public class MainActivity extends Activity implements Td.Listener {
         refresh.setOnClickListener(v -> render());
         head.addView(refresh);
         root.addView(head);
-        recentBox = new LinearLayout(this);
-        recentBox.setOrientation(LinearLayout.VERTICAL);
+        recentBox = vertical();
         recentBox.addView(tv("Loading…", 15, grey, false));
         root.addView(recentBox);
         loadRecent();
+    }
 
+    private void loadQuick() {
+        clipText = clipboardPreview();
+        if (hasFilesAccess()) {
+            downloads = newest(publicDir(Environment.DIRECTORY_DOWNLOADS));
+            shots = newest(new File(publicDir(Environment.DIRECTORY_PICTURES), "Screenshots"),
+                    new File(publicDir(Environment.DIRECTORY_DCIM), "Screenshots"));
+            shotThumb = shots.isEmpty() ? null : thumb(shots.get(0));
+        }
+        showQuick();
+        loadSent();
+    }
+
+    private void loadSent() {
+        Sent sent = td.sent;
+        if (sent == null) return;
+        List<File> files = new ArrayList<>(downloads);
+        files.addAll(shots);
+        String text = clipText == null ? null : clipText.toString();
+        background.execute(() -> {
+            Set<File> found = new HashSet<>();
+            for (File f : files) if (sent.containsFile(f)) found.add(f);
+            String foundText = text != null && sent.containsText(text) ? text : null;
+            runOnUiThread(() -> {
+                if (found.equals(sentFiles) && Objects.equals(foundText, sentText)) return;
+                sentFiles = found;
+                sentText = foundText;
+                showQuick();
+            });
+        });
+    }
+
+    private void showQuick() {
+        if (quickBox == null) return;
+        quickBox.removeAllViews();
+        boolean clipSent = clipText != null && clipText.toString().equals(sentText);
+        card("Clipboard", preview(clipText == null ? "Empty" : clipText), null, null,
+                clipText == null ? null : clipSent ? "Sent" : "Send ›", clipText == null || clipSent ? null : v -> sendClipboard());
+        if (!hasFilesAccess()) {
+            card("Last download & screenshot", preview("Tap to allow file access (one time)"), null, null, "Send ›", v -> startActivity(
+                    new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + getPackageName()))));
+            return;
+        }
+        filesCard("download", downloads, downloadCount, null, n -> downloadCount = n);
+        filesCard("screenshot", shots, shotCount, shotThumb, n -> shotCount = n);
     }
 
     private void showMenu(View anchor) {
@@ -219,16 +274,17 @@ public class MainActivity extends Activity implements Td.Listener {
         ClipData c = getSystemService(ClipboardManager.class).getPrimaryClip();
         if (c == null || c.getItemCount() == 0) { toast("Clipboard is empty"); return; }
         ClipData.Item it = c.getItemAt(0);
-        if (it.getUri() != null) { sendFiles(it.getUri()); return; }
+        if (it.getUri() != null) { sendFiles(false, it.getUri()); return; }
         UploadService.start(this, new Intent(this, UploadService.class).putExtra("text", it.coerceToText(this).toString()));
         toast("Saving clipboard…");
     }
 
-    private void sendFiles(Uri... uris) {
+    private void sendFiles(boolean album, Uri... uris) {
         ClipData clip = ClipData.newRawUri("", uris[0]);
         for (int i = 1; i < uris.length; i++) clip.addItem(new ClipData.Item(uris[i]));
         Intent svc = new Intent(this, UploadService.class);
         svc.setClipData(clip);
+        svc.putExtra(UploadService.EXTRA_ALBUM, album);
         svc.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         UploadService.start(this, svc);
         toast(uris.length == 1 ? "Saving…" : "Saving " + uris.length + " files…");
@@ -241,8 +297,8 @@ public class MainActivity extends Activity implements Td.Listener {
         if (c != null) {
             Uri[] us = new Uri[c.getItemCount()];
             for (int i = 0; i < us.length; i++) us[i] = c.getItemAt(i).getUri();
-            sendFiles(us);
-        } else if (data.getData() != null) sendFiles(data.getData());
+            sendFiles(false, us);
+        } else if (data.getData() != null) sendFiles(false, data.getData());
     }
 
     // ---------------------------------------------------------------- recent messages
@@ -357,26 +413,24 @@ public class MainActivity extends Activity implements Td.Listener {
 
     private static File publicDir(String type) { return Environment.getExternalStoragePublicDirectory(type); }
 
-    /** Newest regular, non-hidden file across the given folders. */
-    private static File newest(File... dirs) {
-        File best = null;
+    private static List<File> newest(File... dirs) {
+        Map<File, Long> times = new HashMap<>();
         for (File d : dirs) {
             File[] fs = d.listFiles();
             if (fs == null) continue;
-            for (File f : fs)
-                if (f.isFile() && !f.getName().startsWith(".") && (best == null || f.lastModified() > best.lastModified())) best = f;
+            for (File f : fs) if (f.isFile() && !f.getName().startsWith(".")) times.put(f, f.lastModified());
         }
-        return best;
+        List<File> files = new ArrayList<>(times.keySet());
+        files.sort(Comparator.comparing(times::get, Comparator.reverseOrder()));
+        return new ArrayList<>(files.subList(0, Math.min(MAX_ALBUM, files.size())));
     }
 
     private CharSequence describe(File f) {
-        if (f == null) return "Nothing here";
         return f.getName() + "\n" + Formatter.formatShortFileSize(this, f.length()) + " · "
                 + DateUtils.getRelativeTimeSpanString(f.lastModified());
     }
 
     private static Bitmap thumb(File f) {
-        if (f == null) return null;
         BitmapFactory.Options o = new BitmapFactory.Options();
         o.inSampleSize = 8;
         return BitmapFactory.decodeFile(f.getAbsolutePath(), o);
@@ -392,6 +446,12 @@ public class MainActivity extends Activity implements Td.Listener {
         g.setCornerRadius(radius);
         if (stroke != 0) g.setStroke(dp(1) + 1, stroke);
         return g;
+    }
+
+    private LinearLayout vertical() {
+        LinearLayout v = new LinearLayout(this);
+        v.setOrientation(LinearLayout.VERTICAL);
+        return v;
     }
 
     private TextView tv(CharSequence t, float size, int color, boolean bold) {
@@ -458,23 +518,85 @@ public class MainActivity extends Activity implements Td.Listener {
         root.addView(b, lp);
     }
 
-    private void card(String title, CharSequence sub, Bitmap img, View.OnClickListener l) {
-        LinearLayout c = new LinearLayout(this);
-        c.setOrientation(LinearLayout.HORIZONTAL);
+    private void filesCard(String what, List<File> files, int count, Bitmap img, IntConsumer setCount) {
+        if (files.isEmpty()) { card("Last " + what, preview("Nothing here"), null, null, null, null); return; }
+        int n = Math.min(count, files.size());
+        List<File> picked = files.subList(0, n);
+        List<Uri> unsent = new ArrayList<>();
+        for (File f : picked) if (!sentFiles.contains(f)) unsent.add(Uri.fromFile(f));
+        Collections.reverse(unsent);
+
+        String action = unsent.isEmpty() ? "Sent" : n == 1 ? "Send ›" : "Send " + unsent.size() + " ›";
+        card(n == 1 ? "Last " + what : "Last " + n + " " + what + "s", n == 1 ? preview(describe(files.get(0))) : fileList(picked),
+                img, stepper(n, files.size(), setCount), action,
+                unsent.isEmpty() ? null : v -> sendFiles(true, unsent.toArray(new Uri[0])));
+    }
+
+    private View fileList(List<File> files) {
+        LinearLayout list = vertical();
+        for (File f : files) {
+            boolean sent = sentFiles.contains(f);
+            LinearLayout row = new LinearLayout(this);
+            row.setPadding(0, dp(4), 0, 0);
+            TextView name = tv(f.getName(), 15, sent ? grey : ink, false);
+            name.setSingleLine(true);
+            name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            row.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+            if (sent) {
+                TextView mark = tv("Sent", 15, grey, true);
+                mark.setPadding(dp(10), 0, 0, 0);
+                row.addView(mark);
+            }
+            list.addView(row);
+        }
+        return list;
+    }
+
+    private View stepper(int n, int max, IntConsumer setCount) {
+        LinearLayout box = new LinearLayout(this);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setClickable(true);
+        box.addView(stepButton("-", "Fewer", n > 1, v -> { setCount.accept(n - 1); showQuick(); }));
+        TextView count = tv(String.valueOf(n), 17, ink, true);
+        count.setGravity(Gravity.CENTER);
+        box.addView(count, new LinearLayout.LayoutParams(dp(40), -2));
+        box.addView(stepButton("+", "More", n < max, v -> { setCount.accept(n + 1); showQuick(); }));
+        return box;
+    }
+
+    private View stepButton(String sign, String description, boolean enabled, View.OnClickListener l) {
+        TextView b = tv(sign, 20, enabled ? ink : line, true);
+        b.setGravity(Gravity.CENTER);
+        b.setBackground(box(paper, line, dp(10)));
+        b.setContentDescription(description);
+        b.setOnClickListener(l);
+        b.setEnabled(enabled);
+        b.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(44)));
+        return b;
+    }
+
+    private TextView preview(CharSequence t) {
+        TextView v = tv(t, 15, grey, false);
+        v.setMaxLines(2);
+        v.setEllipsize(TextUtils.TruncateAt.END);
+        v.setPadding(0, dp(4), 0, 0);
+        return v;
+    }
+
+    private void card(String title, View body, Bitmap img, View stepper, String action, View.OnClickListener l) {
+        LinearLayout c = vertical();
         c.setGravity(Gravity.CENTER_VERTICAL);
         c.setPadding(dp(18), dp(16), dp(18), dp(16));
         c.setBackground(box(paper, l == null ? line : ink, dp(14)));
         c.setMinimumHeight(dp(84));
 
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout top = new LinearLayout(this);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout col = vertical();
         col.addView(tv(title, 19, l == null ? grey : ink, true));
-        TextView s = tv(sub, 15, grey, false);
-        s.setMaxLines(2);
-        s.setEllipsize(TextUtils.TruncateAt.END);
-        s.setPadding(0, dp(4), 0, 0);
-        col.addView(s);
-        c.addView(col, new LinearLayout.LayoutParams(0, -2, 1));
+        col.addView(body);
+        top.addView(col, new LinearLayout.LayoutParams(0, -2, 1));
+        c.addView(top);
 
         if (img != null) {
             ImageView iv = new ImageView(this);
@@ -484,17 +606,26 @@ public class MainActivity extends Activity implements Td.Listener {
             iv.setClipToOutline(true);
             LinearLayout.LayoutParams ip = new LinearLayout.LayoutParams(dp(64), dp(84));
             ip.leftMargin = dp(12);
-            c.addView(iv, ip);
+            top.addView(iv, ip);
         }
-        if (l != null) {
-            TextView arrow = tv("Send ›", 17, ink, true);
+        LinearLayout actionRow = top;
+        if (stepper != null) {
+            actionRow = new LinearLayout(this);
+            actionRow.setGravity(Gravity.CENTER_VERTICAL);
+            actionRow.setPadding(0, dp(12), 0, 0);
+            actionRow.addView(stepper);
+            actionRow.addView(new View(this), new LinearLayout.LayoutParams(0, 0, 1));
+            c.addView(actionRow);
+        }
+        if (action != null) {
+            TextView arrow = tv(action, 17, l == null ? grey : ink, true);
             arrow.setPadding(dp(14), 0, 0, 0);
-            c.addView(arrow);
-            c.setOnClickListener(l);
+            actionRow.addView(arrow);
         }
+        if (l != null) c.setOnClickListener(l);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
         lp.bottomMargin = dp(12);
-        root.addView(c, lp);
+        quickBox.addView(c, lp);
     }
 
     private void link(String label, View.OnClickListener l) {

@@ -34,10 +34,13 @@ TG Saver: a single-purpose Android app. You share any file or text to it, and it
 - **`UploadService`**: a foreground service with a single-thread worker.
   - The worker blocks in `awaitSavedChat` and copies content:// URIs to the cache.
   - It sends each file as `InputMessageDocument`, so files upload unconverted.
-  - It tracks the temp message ids until `UpdateMessageSendSucceeded`/`Failed` arrives, and shows aggregate progress in a notification.
+  - Quick-send cards pass `EXTRA_ALBUM`: 2-10 files then go out as one `SendMessageAlbum`. TDLib validates an album as a whole, so if it rejects the call the files are sent one by one. Shares and Browse always send separate messages.
+  - Every item is checked against `Sent` (and against what is uploading right now) before sending. Duplicates are skipped and counted in the final notification.
+  - It tracks the temp message ids until `UpdateMessageSendSucceeded`/`Failed` arrives (or `UpdateDeleteMessages`, when a send is cancelled), and shows aggregate progress in a notification.
   - It stops itself when `inFlight` reaches 0. The stop check runs on the main thread to avoid racing a new share.
+- **`Sent`**: the per-account history of confirmed sends, in the SharedPreferences file `sent_<user id>`. Keys are content hashes (size + SHA-256, plus the caption's hash if there is one), so the same file is recognized whichever way it was sent. Only `UpdateMessageSendSucceeded` adds to it.
 - **`MainActivity`**: the whole UI, built in code (no layout XML).
-  - It shows the login steps, then the home screen: Browse & send; quick-send cards for clipboard, newest file in Downloads, and newest screenshot (needs `MANAGE_EXTERNAL_STORAGE`); and the last 5 Saved Messages, which update live from TDLib updates and use the inline minithumbnails.
+  - It shows the login steps, then the home screen: Browse & send; quick-send cards for clipboard, newest files in Downloads, and newest screenshots (needs `MANAGE_EXTERNAL_STORAGE`), with a - / + count from 1 to 10 and a "Sent" mark; and the last 5 Saved Messages, which update live from TDLib updates and use the inline minithumbnails.
   - Colors come from theme attributes, and the app follows the system light/dark theme (`values/` and `values-night/` styles).
 
 ## UI preferences (from the user)

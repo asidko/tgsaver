@@ -18,11 +18,10 @@ A small Android app with one job: put things into your Telegram Saved Messages.
 Share a file, a photo, a link or some text, pick **Saved Messages**, and it uploads in
 the background. No chat to choose, no send button.
 
-## What's new in v1.1.0
+## What's new in v1.2.0
 
-- **Quick send** — one tap sends the clipboard, your last download or your last screenshot.
-- **Recent list** — the last 5 Saved Messages, updated live.
-- **Light and dark** — the app follows the system theme.
+- **Send several at once** - use - / + on the quick-send cards to send up to 10 of your latest downloads or screenshots as one grouped message.
+- **No duplicates** - something already saved is skipped, and its card says "Sent".
 
 ## Why
 
@@ -50,6 +49,8 @@ TG Saver signs in as you, with your own Telegram API keys. You do this once.
 - **From any app** — Share → **Saved Messages**. Several files at once work too. A notification shows the progress and the result.
 - **From TG Saver** — tap **Browse files & send**, or one of the quick-send cards.
   The last-download and last-screenshot cards need Android 11 or newer.
+  Tap **+** on them to send the last 2, 3 or up to 10 files together.
+- **Sending it again** - the same file or text is saved only once. If an upload failed or was cancelled, just send it again.
 - **Log out** — in the ⋮ menu.
 
 Files, including photos and videos, are sent as documents, so Telegram doesn't recompress them.
@@ -71,7 +72,8 @@ TDLib, Telegram's own client library.
 | All files access | Find your last download and last screenshot. Optional: sharing and browsing work without it |
 
 Your API keys and login session stay in the app's private storage, and Android backup is
-turned off. The TDLib database is **not** encrypted with a key of its own, so on a rooted
+turned off. To skip duplicates, the app also keeps fingerprints (SHA-256) of what you sent,
+never the content itself. The TDLib database is **not** encrypted with a key of its own, so on a rooted
 or compromised device it could be read. Logging out ends the session.
 
 ## Build from source

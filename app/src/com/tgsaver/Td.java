@@ -39,6 +39,7 @@ public final class Td {
     private Client client;
     public volatile TdApi.AuthorizationState authState;
     public volatile TdApi.User me;
+    public volatile Sent sent;
     /** Completes with the Saved Messages chat id once logged in; replaced when auth leaves Ready. */
     private volatile CompletableFuture<Long> savedChat = new CompletableFuture<>();
 
@@ -101,6 +102,7 @@ public final class Td {
                     if (!(r instanceof TdApi.User)) { dispatch(r); return; }
                     me = (TdApi.User) r;
                     prefs.edit().putLong("my_id", me.id).apply();
+                    sent = new Sent(ctx, me.id);
                     // Saved Messages = private chat with yourself; make sure TDLib knows it.
                     send(new TdApi.CreatePrivateChat(me.id, false), c -> {
                         if (c instanceof TdApi.Chat) savedChat.complete(((TdApi.Chat) c).id);
